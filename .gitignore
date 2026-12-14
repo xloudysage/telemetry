@@ -1,0 +1,47 @@
+# Gradle
+.gradle/
+**/build/
+.kotlin/
+gradle-app.setting
+
+# Android Studio
+.idea/
+*.iml
+*.ipr
+*.iws
+captures/
+.navigation/
+
+# Local configuration
+local.properties
+secrets.properties
+.env
+.env.*
+
+# Signing keys
+*.jks
+*.keystore
+keystore.properties
+
+# Build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Native builds
+.externalNativeBuild/
+.cxx/
+obj/
+
+# Logs
+*.log
+
+# Operating system
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# VS Code
+.vscode/
