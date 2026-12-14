@@ -11,10 +11,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.xloudysage.telemetry.collectors.DeviceCollector
-import com.xloudysage.telemetry.collectors.BatteryCollector
+import com.xloudysage.telemetry.collectors.*
 
 class MainActivity : ComponentActivity() {
+
+    private fun collectTelemetry(): Map<String, Map<String, String>> {
+        return linkedMapOf(
+            "Device" to DeviceCollector.collect(),
+            "Battery" to BatteryCollector.collect(this),
+            "Memory" to MemoryCollector.collect(this),
+            "Storage" to StorageCollector.collect(this),
+            "Display" to DisplayCollector.collect(this)
+        )
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -25,12 +34,8 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 Scaffold { innerPadding ->
 
-                    var device by remember {
-                        mutableStateOf(DeviceCollector.collect())
-                    }
-
-                    var battery by remember {
-                        mutableStateOf(BatteryCollector.collect(this@MainActivity))
+                    var telemetry by remember {
+                        mutableStateOf(collectTelemetry())
                     }
 
                     Column(
@@ -46,34 +51,27 @@ class MainActivity : ComponentActivity() {
                         )
 
                         Button(onClick = {
-                            device = DeviceCollector.collect()
-                            battery = BatteryCollector.collect(this@MainActivity)
+                            telemetry = collectTelemetry()
                         }) {
                             Text("Refresh")
                         }
 
-                        Spacer(Modifier.height(16.dp))
+                        for ((section, values) in telemetry) {
+                            Spacer(Modifier.height(16.dp))
 
-                        Text(
-                            "Device",
-                            style = MaterialTheme.typography.titleLarge
-                        )
+                            Text(
+                                section,
+                                style = MaterialTheme.typography.titleLarge
+                            )
 
-                        for ((key, value) in device) {
-                            Text("$key: $value")
-                        }
+                            Spacer(Modifier.height(8.dp))
 
-                        Spacer(Modifier.height(16.dp))
-                        HorizontalDivider()
-                        Spacer(Modifier.height(16.dp))
+                            for ((key, value) in values) {
+                                Text("$key: $value")
+                            }
 
-                        Text(
-                            "Battery",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        for ((key, value) in battery) {
-                            Text("$key: $value")
+                            Spacer(Modifier.height(16.dp))
+                            HorizontalDivider()
                         }
                     }
                 }
