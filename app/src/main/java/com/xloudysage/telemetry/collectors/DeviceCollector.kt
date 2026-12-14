@@ -1,10 +1,12 @@
+
 package com.xloudysage.telemetry.collectors
 
-import android.os.SystemClock
 import android.os.Build
+import android.os.SystemClock
 
 object DeviceCollector {
-    fun collect(): Map<String, String>{
+
+    fun collect(): Map<String, String> {
         val uptime = SystemClock.elapsedRealtime() / 1000
 
         return linkedMapOf(
