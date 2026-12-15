@@ -1,24 +1,66 @@
 package com.xloudysage.telemetry.screens
 
 import android.hardware.Sensor
+import android.hardware.SensorManager
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.xloudysage.telemetry.collectors.*
+import com.xloudysage.telemetry.components.SensorGraph
 import kotlinx.coroutines.delay
 import java.util.Locale
+
+private data class SensorDefinition(
+    val type: Int,
+    val name: String,
+    val unit: String,
+    val labels: List<String>
+)
+
+private val sensorDefinitions = listOf(
+    SensorDefinition(
+        Sensor.TYPE_ACCELEROMETER,
+        "Accelerometer",
+        "m/s^2",
+        listOf("X", "Y", "Z")
+    ),
+    SensorDefinition(
+        Sensor.TYPE_GYROSCOPE,
+        "Gyroscope",
+        "rad/s",
+        listOf("X", "Y", "Z")
+    ),
+    SensorDefinition(
+        Sensor.TYPE_MAGNETIC_FIELD,
+        "Magnetometer",
+        "uT",
+        listOf("X", "Y", "Z")
+    ),
+    SensorDefinition(
+        Sensor.TYPE_LIGHT,
+        "Ambient Light",
+        "lux",
+        listOf("Light")
+    ),
+    SensorDefinition(
+        Sensor.TYPE_PRESSURE,
+        "Atmospheric Pressure",
+        "hPa",
+        listOf("Pressure")
+    )
+)
 
 private fun collectTelemetry(
     activity: ComponentActivity
 ): Map<String, Map<String, String>> {
-
     return linkedMapOf(
         "Device" to DeviceCollector.collect(),
         "Battery" to BatteryCollector.collect(activity),
@@ -28,45 +70,95 @@ private fun collectTelemetry(
     )
 }
 
+private fun formatReading(value: Float): String {
+    return String.format(Locale.US, "%.3f", value)
+}
+
 @Composable
-private fun SensorSection(
-    name: String,
-    unit: String,
-    values: List<Float>?,
+private fun LiveSensorCard(
+    definition: SensorDefinition,
+    samples: List<SensorSample>,
     available: Boolean,
     registered: Boolean,
-    active: Boolean
+    running: Boolean,
+    showGraphs: Boolean,
+    pressureReference: Float?,
+    onResetAltitude: () -> Unit
 ) {
-    Text(
-        name,
-        style = MaterialTheme.typography.titleLarge
-    )
+    Card(
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                definition.name,
+                style = MaterialTheme.typography.titleLarge
+            )
 
-    Spacer(Modifier.height(8.dp))
+            val latest = samples.lastOrNull()
 
-    when {
-        !available -> Text("Sensor unavailable")
-        !active -> Text("Monitoring paused")
-        !registered -> Text("Sensor registration failed")
-        values == null -> Text("Waiting for readings...")
-        else -> {
-            val axes = listOf("X", "Y", "Z")
+            when {
+                !available -> Text("Sensor unavailable")
+                running && !registered ->
+                    Text("Sensor registration failed")
+                !running && latest == null ->
+                    Text("Monitoring paused")
+                latest == null ->
+                    Text("Waiting for readings...")
+                else -> {
+                    if (!running) {
+                        Text("Paused - last reading")
+                    }
 
-            for (index in axes.indices) {
-                val value = String.format(
-                    Locale.US,
-                    "%.3f",
-                    values[index]
-                )
+                    for (axis in definition.labels.indices) {
+                        Text(
+                            "${definition.labels[axis]}: " +
+                            "${formatReading(latest.values[axis])} " +
+                            definition.unit
+                        )
+                    }
 
-                Text("${axes[index]}: $value $unit")
+                    if (definition.type == Sensor.TYPE_PRESSURE) {
+                        val pressure = latest.values.first()
+
+                        if (
+                            pressureReference != null &&
+                            pressureReference > 0f &&
+                            pressure > 0f
+                        ) {
+                            val altitude = SensorManager.getAltitude(
+                                pressureReference,
+                                pressure
+                            )
+
+                            Text(
+                                "Relative altitude: " +
+                                "${formatReading(altitude)} m"
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onResetAltitude
+                        ) {
+                            Text("Reset altitude reference")
+                        }
+                    }
+
+                    if (showGraphs) {
+                        Spacer(Modifier.height(8.dp))
+
+                        SensorGraph(
+                            samples = samples,
+                            labels = definition.labels,
+                            unit = definition.unit
+                        )
+                    }
+                }
             }
         }
     }
-
-    Spacer(Modifier.height(16.dp))
-    HorizontalDivider()
-    Spacer(Modifier.height(16.dp))
 }
 
 @Composable
@@ -74,16 +166,23 @@ fun OverviewScreen(
     activity: ComponentActivity,
     modifier: Modifier = Modifier
 ) {
-    val sensorCollector = remember(activity) {
+    val collector = remember(activity) {
         SensorCollector(activity)
     }
 
-    val sensors = remember(sensorCollector) {
-        sensorCollector.enumerate()
+    val sensors = remember(collector) {
+        collector.enumerate()
     }
 
-    val readings = remember {
-        mutableStateMapOf<Int, List<Float>>()
+    val availableSensors = remember(collector) {
+        sensorDefinitions
+            .filter { collector.hasSensor(it.type) }
+            .map { it.type }
+            .toSet()
+    }
+
+    var samples by remember {
+        mutableStateOf<Map<Int, List<SensorSample>>>(emptyMap())
     }
 
     var registeredSensors by remember {
@@ -94,40 +193,61 @@ fun OverviewScreen(
         mutableStateOf(collectTelemetry(activity))
     }
 
-    var active by remember {
+    var samplingHz by rememberSaveable {
+        mutableIntStateOf(10)
+    }
+
+    var monitoringEnabled by rememberSaveable {
+        mutableStateOf(true)
+    }
+
+    var running by remember {
         mutableStateOf(false)
     }
 
-    var showSensors by remember {
+    var showSensors by rememberSaveable {
         mutableStateOf(false)
+    }
+
+    var showGraphs by rememberSaveable {
+        mutableStateOf(true)
+    }
+
+    var showFrequencyMenu by remember {
+        mutableStateOf(false)
+    }
+
+    var pressureReference by remember {
+        mutableStateOf<Float?>(null)
     }
 
     var refreshCount by remember {
         mutableIntStateOf(0)
     }
 
-    DisposableEffect(activity, sensorCollector) {
+    DisposableEffect(
+        activity,
+        collector,
+        samplingHz,
+        monitoringEnabled
+    ) {
+        running = false
 
         val observer = LifecycleEventObserver { _, event ->
-
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
-                    readings.clear()
-
-                    registeredSensors = sensorCollector.start {
-                        type, values ->
-
-                        readings[type] = values
+                    if (monitoringEnabled) {
+                        samples = emptyMap()
+                        registeredSensors = collector.start(samplingHz)
+                        running = true
                     }
-
-                    active = true
                 }
 
                 Lifecycle.Event.ON_PAUSE -> {
-                    active = false
-                    sensorCollector.stop()
+                    samples = collector.snapshot()
+                    collector.stop()
                     registeredSensors = emptySet()
-                    readings.clear()
+                    running = false
                 }
 
                 else -> Unit
@@ -138,12 +258,33 @@ fun OverviewScreen(
 
         onDispose {
             activity.lifecycle.removeObserver(observer)
-            sensorCollector.stop()
+            collector.stop()
         }
     }
 
-    LaunchedEffect(active) {
-        if (active) {
+    LaunchedEffect(running, samplingHz) {
+        if (running) {
+            while (true) {
+                samples = collector.snapshot()
+
+                if (pressureReference == null) {
+                    val pressure = samples[Sensor.TYPE_PRESSURE]
+                        ?.lastOrNull()
+                        ?.values
+                        ?.firstOrNull()
+
+                    if (pressure != null && pressure > 0f) {
+                        pressureReference = pressure
+                    }
+                }
+
+                delay(200)
+            }
+        }
+    }
+
+    LaunchedEffect(running) {
+        if (running) {
             while (true) {
                 telemetry = collectTelemetry(activity)
                 refreshCount++
@@ -152,139 +293,218 @@ fun OverviewScreen(
         }
     }
 
-    Column(
+    LazyColumn(
         modifier = modifier
-            .padding(16.dp)
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            "Telemetry",
-            style = MaterialTheme.typography.headlineLarge
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        Text(
-            if (active) "Live monitoring active"
-            else "Monitoring paused"
-        )
-
-        Text("Automatic refresh: 2 seconds")
-        Text("Refresh count: $refreshCount")
-
-        Button(onClick = {
-            telemetry = collectTelemetry(activity)
-            refreshCount++
-        }) {
-            Text("Refresh")
-        }
-
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider()
-        Spacer(Modifier.height(16.dp))
-
-        Text(
-            "Live Sensors",
-            style = MaterialTheme.typography.headlineMedium
-        )
-
-        Text("Requested sampling rate: 10 Hz")
-
-        Spacer(Modifier.height(16.dp))
-
-        SensorSection(
-            name = "Accelerometer",
-            unit = "m/s2",
-            values = readings[Sensor.TYPE_ACCELEROMETER],
-            available = sensorCollector.hasSensor(
-                Sensor.TYPE_ACCELEROMETER
-            ),
-            registered = Sensor.TYPE_ACCELEROMETER in registeredSensors,
-            active = active
-        )
-
-        SensorSection(
-            name = "Gyroscope",
-            unit = "rad/s",
-            values = readings[Sensor.TYPE_GYROSCOPE],
-            available = sensorCollector.hasSensor(
-                Sensor.TYPE_GYROSCOPE
-            ),
-            registered = Sensor.TYPE_GYROSCOPE in registeredSensors,
-            active = active
-        )
-
-        SensorSection(
-            name = "Magnetometer",
-            unit = "uT",
-            values = readings[Sensor.TYPE_MAGNETIC_FIELD],
-            available = sensorCollector.hasSensor(
-                Sensor.TYPE_MAGNETIC_FIELD
-            ),
-            registered = Sensor.TYPE_MAGNETIC_FIELD in registeredSensors,
-            active = active
-        )
-
-        Text(
-            "Sensor Inventory",
-            style = MaterialTheme.typography.titleLarge
-        )
-
-        Text("Detected sensors: ${sensors.size}")
-
-        OutlinedButton(onClick = {
-            showSensors = !showSensors
-        }) {
+        item {
             Text(
-                if (showSensors) "Hide sensors"
-                else "Show sensors"
+                "Telemetry",
+                style = MaterialTheme.typography.headlineLarge
             )
+
+            Text(
+                if (running) "Live monitoring active"
+                else "Monitoring paused"
+            )
+
+            Text("Automatic refresh: 2 seconds")
+            Text("Refresh count: $refreshCount")
         }
 
-        if (showSensors) {
-            for (sensor in sensors) {
-                Spacer(Modifier.height(8.dp))
+        item {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        monitoringEnabled = !monitoringEnabled
+                    }
+                ) {
+                    Text(
+                        if (monitoringEnabled) "Pause"
+                        else "Resume"
+                    )
+                }
 
-                Text(
-                    sensor.name,
-                    style = MaterialTheme.typography.titleMedium
-                )
-
-                Text("Vendor: ${sensor.vendor}")
-                Text("Type: ${sensor.type}")
-                Text("Identifier: ${sensor.stringType}")
-                Text("Version: ${sensor.version}")
-                Text("Maximum range: ${sensor.maximumRange}")
-                Text("Resolution: ${sensor.resolution}")
-                Text("Power: ${sensor.power} mA")
-                Text("Minimum delay: ${sensor.minDelay} us")
-                Text("Wake-up sensor: ${sensor.isWakeUpSensor}")
-
-                Spacer(Modifier.height(8.dp))
-                HorizontalDivider()
+                OutlinedButton(
+                    onClick = {
+                        telemetry = collectTelemetry(activity)
+                        refreshCount++
+                    }
+                ) {
+                    Text("Refresh")
+                }
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider()
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Monitoring Settings",
+                        style = MaterialTheme.typography.titleLarge
+                    )
 
-        for ((section, values) in telemetry) {
-            Spacer(Modifier.height(16.dp))
+                    Text("Requested sampling: $samplingHz Hz")
+                    Text("Graph updates: 5 per second")
 
+                    Box {
+                        OutlinedButton(
+                            onClick = {
+                                showFrequencyMenu = true
+                            }
+                        ) {
+                            Text("Change sampling frequency")
+                        }
+
+                        DropdownMenu(
+                            expanded = showFrequencyMenu,
+                            onDismissRequest = {
+                                showFrequencyMenu = false
+                            }
+                        ) {
+                            for (frequency in listOf(1, 5, 10, 25, 50)) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text("$frequency Hz")
+                                    },
+                                    onClick = {
+                                        samplingHz = frequency
+                                        showFrequencyMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement =
+                            Arrangement.SpaceBetween,
+                        verticalAlignment =
+                            androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        Text("Show live graphs")
+
+                        Switch(
+                            checked = showGraphs,
+                            onCheckedChange = {
+                                showGraphs = it
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
             Text(
-                section,
+                "Live Sensors",
+                style = MaterialTheme.typography.headlineMedium
+            )
+        }
+
+        items(
+            sensorDefinitions,
+            key = { it.type }
+        ) { definition ->
+            LiveSensorCard(
+                definition = definition,
+                samples = samples[definition.type].orEmpty(),
+                available = definition.type in availableSensors,
+                registered = definition.type in registeredSensors,
+                running = running,
+                showGraphs = showGraphs,
+                pressureReference = pressureReference,
+                onResetAltitude = {
+                    val pressure = samples[Sensor.TYPE_PRESSURE]
+                        ?.lastOrNull()
+                        ?.values
+                        ?.firstOrNull()
+
+                    if (pressure != null && pressure > 0f) {
+                        pressureReference = pressure
+                    }
+                }
+            )
+        }
+
+        item {
+            Text(
+                "Sensor Inventory",
                 style = MaterialTheme.typography.titleLarge
             )
 
-            Spacer(Modifier.height(8.dp))
+            Text("Detected sensors: ${sensors.size}")
 
-            for ((key, value) in values) {
-                Text("$key: $value")
+            OutlinedButton(
+                onClick = {
+                    showSensors = !showSensors
+                }
+            ) {
+                Text(
+                    if (showSensors) "Hide sensors"
+                    else "Show sensors"
+                )
             }
+        }
 
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider()
+        if (showSensors) {
+            items(sensors) { sensor ->
+                Card(
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp)
+                    ) {
+                        Text(
+                            sensor.name,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+
+                        Text("Vendor: ${sensor.vendor}")
+                        Text("Type: ${sensor.type}")
+                        Text("Identifier: ${sensor.stringType}")
+                        Text("Version: ${sensor.version}")
+                        Text("Maximum range: ${sensor.maximumRange}")
+                        Text("Resolution: ${sensor.resolution}")
+                        Text("Power: ${sensor.power} mA")
+                        Text("Minimum delay: ${sensor.minDelay} us")
+                        Text("Wake-up sensor: ${sensor.isWakeUpSensor}")
+                    }
+                }
+            }
+        }
+
+        for ((section, values) in telemetry) {
+            item(key = "telemetry-$section") {
+                Card(
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            section,
+                            style = MaterialTheme.typography.titleLarge
+                        )
+
+                        for ((key, value) in values) {
+                            Text("$key: $value")
+                        }
+                    }
+                }
+            }
         }
     }
 }
